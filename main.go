@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/alecthomas/kong"
+	kongcompletion "github.com/jotaen/kong-completion"
 	"github.com/sirkon/errors"
 	"github.com/sirkon/message"
 )
@@ -39,6 +40,7 @@ func main() {
 		kong.UsageOnError(),
 		kong.Vars{},
 	)
+	kongcompletion.Register(parser)
 	ctx, err := parser.Parse(os.Args[1:])
 	if err != nil {
 		parser.FatalIfErrorf(err)

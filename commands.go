@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 
+	kongcompletion "github.com/jotaen/kong-completion"
 	"github.com/sirkon/errors"
 )
 
@@ -15,9 +16,10 @@ type Commands struct {
 	List   CommandList   `cmd:"" help:"List portals."`
 	Prefix CommandPrefix `cmd:"" help:"List all portals with the given prefix."`
 
-	LogCompact CommandLogCompact `cmd:"" help:"Compact existing op log." name:"log-compact"`
-	Version    CommandVersion    `cmd:"" help:"Show version and exit."`
-	Setup      CommandSetup      `cmd:"" help:"Setup prerequisites."`
+	LogCompact CommandLogCompact         `cmd:"" help:"Compact existing op log." name:"log-compact"`
+	Version    CommandVersion            `cmd:"" help:"Show version and exit."`
+	Setup      CommandSetup              `cmd:"" help:"Setup prerequisites."`
+	Completion kongcompletion.Completion `cmd:"" help:"Generate completion scripts."`
 }
 
 // RunContext контект исполнения команд.
