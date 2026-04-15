@@ -1,12 +1,5 @@
 package main
 
-import (
-	"go/ast"
-	"go/parser"
-
-	"github.com/sirkon/errors"
-)
-
 // Commands структура команд приложения.
 type Commands struct {
 	Here   CommandHere   `cmd:"" help:"Add current directory to portals under the given name."`
@@ -17,7 +10,6 @@ type Commands struct {
 
 	LogCompact CommandLogCompact `cmd:"" help:"Compact existing op log." name:"log-compact"`
 	Version    CommandVersion    `cmd:"" help:"Show version and exit."`
-	Setup      CommandSetup      `cmd:"" help:"Setup prerequisites."`
 	Completion CommandCompletion `cmd:"" help:"Generate completion function."`
 }
 
@@ -27,23 +19,4 @@ type RunContext struct {
 
 	appCacheRoot string
 	opLogFile    string
-}
-
-type identifierName string
-
-// UnmarshalText для реализации encoding.TextUnmarshaler.
-func (id *identifierName) UnmarshalText(text []byte) error {
-	t := string(text)
-	expr, err := parser.ParseExpr(t)
-	if err != nil {
-		return errors.New("invalid identifier")
-	}
-
-	_, ok := expr.(*ast.Ident)
-	if !ok {
-		return errors.New("invalid identifier")
-	}
-
-	(*id) = identifierName(t)
-	return nil
 }
