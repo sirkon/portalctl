@@ -177,7 +177,6 @@ func zshJumper(jumper string) map[string]string {
 			"    if [ ${#words[@]} -ge 3 ]; then",
 			"	    return",
 			"    fi",
-			`    echo ${words} " | " ${#words[@]} >> ~/.pj`,
 			"    local -a _values",
 			"    tocomp=${words[2]}",
 			`    _values=("${(@f)$(portalctl prefix $tocomp)}")`,
