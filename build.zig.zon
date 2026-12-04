@@ -1,0 +1,13 @@
+.{
+    .name = .portalctl,
+    .version = "0.0.1",
+    .dependencies = .{
+        .dap = .{
+            .url = "git+https://github.com/sirkon/dap.git?ref=master#06f620d44af45e4482c3c40c71a2d7d4db000ab9",
+            .hash = "dap-0.1.0-XZkAIkzsEgBt0Xj9wyI-sIhjxS9FS4YL59PI2VWkweF_",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .paths = .{""},
+    .fingerprint = 0x644119072154dd10,
+}

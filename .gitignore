@@ -27,4 +27,6 @@ go.work.sum
 # IDE directories
 .idea/
 .vscode/
+.zed/
 
+zig-pkg/
