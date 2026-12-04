@@ -15,5 +15,6 @@ test "build wiring: version matches the package manifest" {
 }
 
 test {
+    _ = @import("cache.zig");
     _ = @import("portallog.zig");
 }
