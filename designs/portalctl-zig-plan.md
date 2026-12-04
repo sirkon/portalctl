@@ -768,6 +768,19 @@ open. Each needs either an implementation choice or a small design amendment.
 - **D9. `@FieldType(CLI.View, "_here")` is optional.** The stored field is `?ViewHere`; the unwrapped payload is what
   `run` receives. Plan: use `@FieldType(CLI.View, "_here").?` in the `run` signatures, or accept the optional and unwrap
   at the call site.
+- **D10. `std.Io` has no append mode.** §6 requires `O_APPEND|O_CREATE|O_WRONLY`; `std.Io.Dir.createFile` never sets
+  `APPEND` and `std.Io.File` cannot seek, so opening for writing would rewrite the log from offset zero. Plan: `append`
+  opens the descriptor with `std.posix.openat(AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT, .APPEND, .CLOEXEC }, 0o644)`
+  and wraps it in a `std.Io.File` for the single streaming write and the close, so the append stays atomic and the write
+  still goes through `std.Io`. Linux only, like the rest of §4.
+- **D11. Context and error name travel together.** §11 prints `portalctl: <context>: <ErrorName>`, but an error set
+  carries only the error, and the open, read and truncate error sets overlap (`AccessDenied`, `IsDir`), so a return type
+  cannot say which context produced the failure. Plan: `readAll`, `load` and `compact` take
+  `*Failure { context, err }` and return `error.OpLogFailed`, with `error.OutOfMemory` kept separate; this replaces the
+  P4 sketch's `error.OpenFailed` and `error.TruncateOpLog`. `append` has a single context, so it returns its raw error and
+  the caller names `write op record`. `compact` also takes the `warn` sink, because it reads through the same repairing
+  reader and §7's warning applies. Consequence: a read failure repairs per §7 and never surfaces, so `read op log` stays
+  an unused entry of §11's context list.
 
 ---
 

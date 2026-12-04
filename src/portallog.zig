@@ -1,11 +1,36 @@
 const std = @import("std");
 
+const cache = @import("cache.zig");
+
 const max_record_len: usize = 64 << 20;
+
+const append_permissions: std.posix.mode_t = 0o644;
 
 pub const Op = union(enum) {
     add: struct { name: []const u8, path: []const u8 },
     delete: struct { name: []const u8 },
 };
+
+pub const Context = enum {
+    open_op_log,
+    truncate_op_log,
+    compact_op_log,
+
+    pub fn text(self: Context) []const u8 {
+        return switch (self) {
+            .open_op_log => "open op log",
+            .truncate_op_log => "truncate op log",
+            .compact_op_log => "compact op log",
+        };
+    }
+};
+
+pub const Failure = struct {
+    context: Context,
+    err: anyerror,
+};
+
+pub const LogError = error{OpLogFailed} || std.mem.Allocator.Error;
 
 pub const DecodeError = error{ Malformed, OutOfMemory };
 
@@ -149,6 +174,170 @@ fn writeString(buffer: []u8, value: []const u8) usize {
     return prefix_len + value.len;
 }
 
+pub const PortalSet = struct {
+    portals: std.StringHashMapUnmanaged([]const u8) = .empty,
+    ops: []const Op = &.{},
+
+    pub fn get(self: PortalSet, name: []const u8) ?[]const u8 {
+        return self.portals.get(name);
+    }
+
+    pub fn count(self: PortalSet) usize {
+        return self.portals.count();
+    }
+
+    pub fn names(self: PortalSet, arena: std.mem.Allocator) ![][]const u8 {
+        const sorted = try arena.alloc([]const u8, self.portals.count());
+        var keys = self.portals.keyIterator();
+        for (sorted) |*slot| {
+            const key = keys.next() orelse unreachable;
+            slot.* = key.*;
+        }
+        std.mem.sort([]const u8, sorted, {}, lessThanName);
+        return sorted;
+    }
+
+    fn apply(self: *PortalSet, arena: std.mem.Allocator, op: Op) !void {
+        switch (op) {
+            .add => |add| try self.portals.put(arena, add.name, add.path),
+            .delete => |delete| _ = self.portals.remove(delete.name),
+        }
+    }
+};
+
+fn lessThanName(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
+}
+
+pub fn readAll(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: cache.Cache,
+    warn: ?*std.Io.Writer,
+    failure: *Failure,
+) LogError![]const Op {
+    const file = std.Io.Dir.cwd().openFile(io, cfg.log_path, .{ .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => {
+            failure.* = .{ .context = .open_op_log, .err = err };
+            return error.OpLogFailed;
+        },
+    };
+    defer file.close(io);
+
+    var data: std.ArrayList(u8) = .empty;
+    var damaged = false;
+    var file_reader = file.reader(io, &.{});
+    file_reader.interface.appendRemaining(arena, &data, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => unreachable,
+        error.ReadFailed => damaged = true,
+    };
+
+    var ops: std.ArrayList(Op) = .empty;
+    var offset: usize = 0;
+    while (offset < data.items.len) {
+        const decoded = decodeRecord(arena, data.items[offset..]) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Malformed => {
+                damaged = true;
+                break;
+            },
+        };
+        try ops.append(arena, decoded.op);
+        offset += decoded.consumed;
+    }
+
+    if (damaged) {
+        try truncateTo(io, cfg.log_path, offset, failure);
+        if (warn) |writer| writer.print("portalctl: warning: truncating malformed op log at offset {d}\n", .{offset}) catch {};
+    }
+
+    return ops.items;
+}
+
+pub fn load(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: cache.Cache,
+    warn: ?*std.Io.Writer,
+    failure: *Failure,
+) LogError!PortalSet {
+    const ops = try readAll(arena, io, cfg, warn, failure);
+    var set: PortalSet = .{ .ops = ops };
+    for (ops) |op| try set.apply(arena, op);
+    return set;
+}
+
+pub fn append(arena: std.mem.Allocator, io: std.Io, cfg: cache.Cache, op: Op) !void {
+    const record = try encodeRecord(arena, op);
+    const fd = try std.posix.openat(std.posix.AT.FDCWD, cfg.log_path, .{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+        .CLOEXEC = true,
+    }, append_permissions);
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    defer file.close(io);
+    try file.writeStreamingAll(io, record);
+}
+
+pub fn compact(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: cache.Cache,
+    warn: ?*std.Io.Writer,
+    failure: *Failure,
+) LogError!void {
+    const set = try load(arena, io, cfg, warn, failure);
+    try rewrite(arena, io, cfg, set, failure);
+}
+
+fn rewrite(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cfg: cache.Cache,
+    set: PortalSet,
+    failure: *Failure,
+) LogError!void {
+    const sorted = try set.names(arena);
+    const tmp_path = try std.fs.path.join(arena, &.{ cfg.dir, ".tmp" });
+
+    const file = std.Io.Dir.cwd().createFile(io, tmp_path, .{}) catch |err| {
+        failure.* = .{ .context = .compact_op_log, .err = err };
+        return error.OpLogFailed;
+    };
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+
+    {
+        defer file.close(io);
+        for (sorted) |name| {
+            const record = try encodeRecord(arena, .{ .add = .{ .name = name, .path = set.get(name).? } });
+            file.writeStreamingAll(io, record) catch |err| {
+                failure.* = .{ .context = .compact_op_log, .err = err };
+                return error.OpLogFailed;
+            };
+        }
+    }
+
+    std.Io.Dir.renameAbsolute(tmp_path, cfg.log_path, io) catch |err| {
+        failure.* = .{ .context = .compact_op_log, .err = err };
+        return error.OpLogFailed;
+    };
+}
+
+fn truncateTo(io: std.Io, log_path: []const u8, len: usize, failure: *Failure) LogError!void {
+    const file = std.Io.Dir.cwd().openFile(io, log_path, .{ .mode = .write_only }) catch |err| {
+        failure.* = .{ .context = .truncate_op_log, .err = err };
+        return error.OpLogFailed;
+    };
+    defer file.close(io);
+    file.setLength(io, len) catch |err| {
+        failure.* = .{ .context = .truncate_op_log, .err = err };
+        return error.OpLogFailed;
+    };
+}
+
 test "add and delete records match the design hex" {
     const add_record = [_]u8{
         0x13, 0x01, 0x00, 0x00, 0x00, 0x04, 0x70, 0x72,
@@ -276,4 +465,364 @@ test "non-minimal length prefix decodes with the true consumed size" {
     defer freeOp(std.testing.allocator, first.op);
     try std.testing.expectEqual(@as(usize, bytes.len), first.consumed);
     try std.testing.expectError(error.Malformed, decodeRecord(std.testing.allocator, trailing[first.consumed..]));
+}
+
+const testing = std.testing;
+
+fn tempCache(arena: std.mem.Allocator, tmp: *testing.TmpDir) !cache.Cache {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try tmp.dir.realPath(testing.io, &buffer);
+    const dir = try std.fs.path.join(arena, &.{ buffer[0..len], "portalctl" });
+    return .{ .dir = dir, .log_path = try std.fs.path.join(arena, &.{ dir, "portalctl.bin" }) };
+}
+
+fn writeLog(cfg: cache.Cache, bytes: []const u8) !void {
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = cfg.log_path, .data = bytes });
+}
+
+fn readLog(arena: std.mem.Allocator, cfg: cache.Cache) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, cfg.log_path, arena, .unlimited);
+}
+
+fn logSize(cfg: cache.Cache) !u64 {
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, cfg.log_path, .{});
+    return stat.size;
+}
+
+fn exists(path: []const u8) bool {
+    _ = std.Io.Dir.cwd().statFile(testing.io, path, .{}) catch return false;
+    return true;
+}
+
+fn tmpPath(arena: std.mem.Allocator, cfg: cache.Cache) ![]const u8 {
+    return std.fs.path.join(arena, &.{ cfg.dir, ".tmp" });
+}
+
+const proj_add = Op{ .add = .{ .name = "proj", .path = "/home/u/p" } };
+
+test "a missing log is an empty log and is not created" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 0), ops.len);
+    try testing.expectEqualStrings("", warn.buffered());
+    try testing.expect(!exists(cfg.log_path));
+}
+
+test "an empty log yields nothing and is not truncated" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+    try writeLog(cfg, "");
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 0), ops.len);
+    try testing.expectEqualStrings("", warn.buffered());
+    try testing.expectEqual(@as(u64, 0), try logSize(cfg));
+}
+
+test "a truncated tail is repaired to the last good record" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const good = try encodeRecord(arena, proj_add);
+    const damaged = try std.mem.concat(arena, u8, &.{ good, &[_]u8{ 0x05, 0x02, 0x00 } });
+    try writeLog(cfg, damaged);
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 1), ops.len);
+    try testing.expectEqualStrings("proj", ops[0].add.name);
+    try testing.expectEqualStrings("/home/u/p", ops[0].add.path);
+    try testing.expectEqualStrings("portalctl: warning: truncating malformed op log at offset 20\n", warn.buffered());
+    try testing.expectEqual(@as(u64, good.len), try logSize(cfg));
+}
+
+test "garbage as the first record truncates the log to nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+    try writeLog(cfg, &[_]u8{ 0xff, 0xff });
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 0), ops.len);
+    try testing.expectEqualStrings("portalctl: warning: truncating malformed op log at offset 0\n", warn.buffered());
+    try testing.expectEqual(@as(u64, 0), try logSize(cfg));
+}
+
+test "an unknown operation code in the middle is repaired" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const good = try encodeRecord(arena, proj_add);
+    const later = try encodeRecord(arena, .{ .add = .{ .name = "other", .path = "/home/u/o" } });
+    const damaged = try std.mem.concat(arena, u8, &.{ good, &[_]u8{ 0x05, 0x03, 0x00, 0x00, 0x00 }, later });
+    try writeLog(cfg, damaged);
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 1), ops.len);
+    try testing.expectEqualStrings("proj", ops[0].add.name);
+    try testing.expectEqualStrings("portalctl: warning: truncating malformed op log at offset 20\n", warn.buffered());
+    try testing.expectEqual(@as(u64, good.len), try logSize(cfg));
+}
+
+test "a declared length above the cap is repaired without allocating" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const good = try encodeRecord(arena, proj_add);
+    const damaged = try std.mem.concat(arena, u8, &.{ good, &[_]u8{ 0x81, 0x80, 0x80, 0x20 } });
+    try writeLog(cfg, damaged);
+
+    const oversized = [_]u8{ 0x81, 0x80, 0x80, 0x20 };
+    try testing.expectError(error.Malformed, decodeRecord(testing.failing_allocator, &oversized));
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 1), ops.len);
+    try testing.expectEqualStrings("portalctl: warning: truncating malformed op log at offset 20\n", warn.buffered());
+    try testing.expectEqual(@as(u64, good.len), try logSize(cfg));
+}
+
+test "a non-minimal length prefix keeps the following record readable" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const prefix = [_]u8{ 0x86, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 'a' };
+    const good = try encodeRecord(arena, proj_add);
+    const bytes = try std.mem.concat(arena, u8, &.{ &prefix, good });
+    try writeLog(cfg, bytes);
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 2), ops.len);
+    try testing.expectEqualStrings("a", ops[0].delete.name);
+    try testing.expectEqualStrings("proj", ops[1].add.name);
+    try testing.expectEqualStrings("", warn.buffered());
+    try testing.expectEqual(@as(u64, bytes.len), try logSize(cfg));
+}
+
+test "a directory in place of the log is an error without truncation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+
+    const dir = try std.Io.Dir.cwd().createDirPathOpen(testing.io, cfg.log_path, .{});
+    dir.close(testing.io);
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    try testing.expectError(error.OpLogFailed, readAll(arena, testing.io, cfg, &warn, &failure));
+    try testing.expectEqual(Context.open_op_log, failure.context);
+    try testing.expectEqual(@as(anyerror, error.IsDir), failure.err);
+    try testing.expectEqualStrings("", warn.buffered());
+
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, cfg.log_path, .{});
+    try testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+}
+
+test "an unreadable log is an error without truncation" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const good = try encodeRecord(arena, proj_add);
+    try writeLog(cfg, good);
+    {
+        const file = try std.Io.Dir.cwd().openFile(testing.io, cfg.log_path, .{});
+        defer file.close(testing.io);
+        try file.setPermissions(testing.io, .fromMode(0o000));
+    }
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    try testing.expectError(error.OpLogFailed, readAll(arena, testing.io, cfg, &warn, &failure));
+    try testing.expectEqual(Context.open_op_log, failure.context);
+    try testing.expectEqual(@as(anyerror, error.AccessDenied), failure.err);
+    try testing.expectEqualStrings("", warn.buffered());
+    try testing.expectEqual(@as(u64, good.len), try logSize(cfg));
+}
+
+test "append then read returns the same operations" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    try append(arena, testing.io, cfg, proj_add);
+    try append(arena, testing.io, cfg, .{ .delete = .{ .name = "proj" } });
+    try testing.expectEqual(@as(u64, 30), try logSize(cfg));
+
+    var warn_buffer: [256]u8 = undefined;
+    var warn = std.Io.Writer.fixed(&warn_buffer);
+    var failure: Failure = undefined;
+    const ops = try readAll(arena, testing.io, cfg, &warn, &failure);
+    try testing.expectEqual(@as(usize, 2), ops.len);
+    try testing.expectEqualStrings("proj", ops[0].add.name);
+    try testing.expectEqualStrings("/home/u/p", ops[0].add.path);
+    try testing.expectEqualStrings("proj", ops[1].delete.name);
+    try testing.expectEqualStrings("", warn.buffered());
+}
+
+test "load applies records in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "a", .path = "/one" } });
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "b", .path = "/two" } });
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "a", .path = "/three" } });
+    try append(arena, testing.io, cfg, .{ .delete = .{ .name = "b" } });
+
+    var failure: Failure = undefined;
+    const set = try load(arena, testing.io, cfg, null, &failure);
+    try testing.expectEqual(@as(usize, 4), set.ops.len);
+    try testing.expectEqual(@as(usize, 1), set.count());
+    try testing.expectEqualStrings("/three", set.get("a").?);
+    try testing.expect(set.get("b") == null);
+}
+
+test "compaction rewrites the log sorted and is idempotent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "b", .path = "/p/b" } });
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "a", .path = "/p/a" } });
+    try append(arena, testing.io, cfg, .{ .delete = .{ .name = "b" } });
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "c", .path = "/p/c" } });
+    try append(arena, testing.io, cfg, .{ .add = .{ .name = "b", .path = "/p/b2" } });
+
+    var failure: Failure = undefined;
+    try compact(arena, testing.io, cfg, null, &failure);
+
+    const expected = try std.mem.concat(arena, u8, &.{
+        try encodeRecord(arena, .{ .add = .{ .name = "a", .path = "/p/a" } }),
+        try encodeRecord(arena, .{ .add = .{ .name = "b", .path = "/p/b2" } }),
+        try encodeRecord(arena, .{ .add = .{ .name = "c", .path = "/p/c" } }),
+    });
+    const first = try readLog(arena, cfg);
+    try testing.expectEqualSlices(u8, expected, first);
+    try testing.expect(!exists(try tmpPath(arena, cfg)));
+
+    try compact(arena, testing.io, cfg, null, &failure);
+    const second = try readLog(arena, cfg);
+    try testing.expectEqualSlices(u8, first, second);
+    try testing.expect(!exists(try tmpPath(arena, cfg)));
+}
+
+test "a failed rename removes the temporary file and keeps the log" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tempCache(arena, &tmp);
+    try cache.ensure(testing.io, cfg);
+
+    const original = try encodeRecord(arena, proj_add);
+    try writeLog(cfg, original);
+
+    var failure: Failure = undefined;
+    const set = try load(arena, testing.io, cfg, null, &failure);
+    try testing.expectEqual(@as(usize, 1), set.count());
+
+    const broken: cache.Cache = .{
+        .dir = cfg.dir,
+        .log_path = try std.fs.path.join(arena, &.{ cfg.dir, "missing", "portalctl.bin" }),
+    };
+    try testing.expectError(error.OpLogFailed, rewrite(arena, testing.io, broken, set, &failure));
+    try testing.expectEqual(Context.compact_op_log, failure.context);
+    try testing.expectEqual(@as(anyerror, error.FileNotFound), failure.err);
+
+    try testing.expect(!exists(try tmpPath(arena, cfg)));
+    const kept = try readLog(arena, cfg);
+    try testing.expectEqualSlices(u8, original, kept);
 }
