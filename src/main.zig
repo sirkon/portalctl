@@ -13,3 +13,7 @@ test "build wiring: version is present" {
 test "build wiring: version matches the package manifest" {
     try std.testing.expectEqualStrings("0.0.1", build_options.version);
 }
+
+test {
+    _ = @import("portallog.zig");
+}
