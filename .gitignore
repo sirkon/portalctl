@@ -30,3 +30,10 @@ go.work.sum
 .zed/
 
 zig-pkg/
+
+# Zig build output
+.zig-cache/
+zig-out/
+
+# Local agent tool state
+.mailbox/

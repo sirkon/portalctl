@@ -1,0 +1,5 @@
+3rd       -> /home/emacs/Sources/3rd
+cmd-tools -> /home/emacs/go/src/github.com/sirkon/cmd-tools
+icons     -> /home/emacs/.local/share/icons
+mine      -> /home/emacs/Sources/mine
+work      -> /home/emacs/Sources/work
