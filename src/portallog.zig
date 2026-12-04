@@ -197,7 +197,7 @@ pub const PortalSet = struct {
         return sorted;
     }
 
-    fn apply(self: *PortalSet, arena: std.mem.Allocator, op: Op) !void {
+    pub fn apply(self: *PortalSet, arena: std.mem.Allocator, op: Op) !void {
         switch (op) {
             .add => |add| try self.portals.put(arena, add.name, add.path),
             .delete => |delete| _ = self.portals.remove(delete.name),

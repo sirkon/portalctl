@@ -24,6 +24,21 @@ pub fn ensure(io: std.Io, cache: Cache) !void {
     dir.close(io);
 }
 
+pub fn currentDir(arena: std.mem.Allocator, io: std.Io, environ: std.process.Environ) ![]const u8 {
+    const physical = try physicalDir(arena, io);
+    const pwd = std.process.Environ.getPosix(environ, "PWD") orelse return physical;
+    if (!std.fs.path.isAbsolute(pwd)) return physical;
+    const logical = std.Io.Dir.realPathFileAbsoluteAlloc(io, pwd, arena) catch return physical;
+    if (!std.mem.eql(u8, logical, physical)) return physical;
+    return arena.dupe(u8, pwd);
+}
+
+fn physicalDir(arena: std.mem.Allocator, io: std.Io) ![]const u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.cwd().realPath(io, &buffer);
+    return arena.dupe(u8, buffer[0..len]);
+}
+
 fn cacheRoot(arena: std.mem.Allocator, environ: std.process.Environ) ResolveError!?[]const u8 {
     if (std.process.Environ.getPosix(environ, "XDG_CACHE_HOME")) |xdg| {
         if (xdg.len != 0 and std.fs.path.isAbsolute(xdg)) return xdg;
@@ -151,4 +166,76 @@ test "the composed log path ends in portalctl/portalctl.bin" {
     const cache = try resolve(arena, environ);
     try testing.expect(std.mem.endsWith(u8, cache.dir, "portalctl"));
     try testing.expect(std.mem.endsWith(u8, cache.log_path, "portalctl/portalctl.bin"));
+}
+
+fn physicalDirForTest(arena: std.mem.Allocator) ![]const u8 {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.cwd().realPath(testing.io, &buffer);
+    return arena.dupe(u8, buffer[0..len]);
+}
+
+test "unset PWD yields the physical working directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const physical = try physicalDirForTest(arena);
+    const dir = try currentDir(arena, testing.io, try fixtureEnviron(arena, &.{}));
+    try testing.expectEqualStrings(physical, dir);
+}
+
+test "PWD naming the working directory is kept" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const physical = try physicalDirForTest(arena);
+    const environ = try fixtureEnviron(arena, &.{.{ "PWD", physical }});
+    const dir = try currentDir(arena, testing.io, environ);
+    try testing.expectEqualStrings(physical, dir);
+}
+
+test "PWD naming another directory falls back to the physical path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const elsewhere = try tempPath(arena, &tmp);
+
+    const physical = try physicalDirForTest(arena);
+    for ([_][]const u8{ elsewhere, "/" }) |pwd| {
+        const environ = try fixtureEnviron(arena, &.{.{ "PWD", pwd }});
+        const dir = try currentDir(arena, testing.io, environ);
+        try testing.expectEqualStrings(physical, dir);
+    }
+}
+
+test "a relative PWD falls back to the physical path" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const physical = try physicalDirForTest(arena);
+    const environ = try fixtureEnviron(arena, &.{.{ "PWD", "." }});
+    const dir = try currentDir(arena, testing.io, environ);
+    try testing.expectEqualStrings(physical, dir);
+}
+
+test "a symlinked PWD keeps the logical spelling" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tempPath(arena, &tmp);
+    const physical = try physicalDirForTest(arena);
+    const logical = try std.fs.path.join(arena, &.{ base, "link" });
+    try std.Io.Dir.cwd().symLink(testing.io, physical, logical, .{});
+
+    const environ = try fixtureEnviron(arena, &.{.{ "PWD", logical }});
+    const dir = try currentDir(arena, testing.io, environ);
+    try testing.expectEqualStrings(logical, dir);
 }
