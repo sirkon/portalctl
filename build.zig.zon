@@ -1,6 +1,6 @@
 .{
     .name = .portalctl,
-    .version = "0.0.1",
+    .version = "0.4.0",
     .dependencies = .{
         .dap = .{
             .url = "git+https://github.com/sirkon/dap.git?ref=master#06f620d44af45e4482c3c40c71a2d7d4db000ab9",

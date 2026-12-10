@@ -31,18 +31,14 @@ pub const zsh_function =
 
 pub const zsh_completion =
     \\#compdef <j>
-    \\compdef _<j> <j>
     \\
-    \\_<j>() {
-    \\    if [ ${#words[@]} -ge 3 ]; then
-++ "\n\t" ++
+    \\if [ ${#words[@]} -ge 3 ]; then
     \\    return
-    \\    fi
-    \\    local -a _values
-    \\    tocomp=${words[2]}
-    \\    _values=("${(@f)$(portalctl prefix $tocomp)}")
-    \\    compadd -a _values
-    \\}
+    \\fi
+    \\local -a _values
+    \\tocomp=${words[2]}
+    \\_values=("${(@f)$(portalctl prefix $tocomp)}")
+    \\compadd -a _values
     \\
 ;
 
@@ -288,9 +284,9 @@ test "template bodies are the exact bytes from the design" {
         (try functionBody(arena, .zsh, "pj")).?,
     );
     try testing.expectEqualStrings(
-        "#compdef pj\ncompdef _pj pj\n\n_pj() {\n    if [ ${#words[@]} -ge 3 ]; then\n\t    return\n" ++
-            "    fi\n    local -a _values\n    tocomp=${words[2]}\n" ++
-            "    _values=(\"${(@f)$(portalctl prefix $tocomp)}\")\n    compadd -a _values\n}\n",
+        "#compdef pj\n\nif [ ${#words[@]} -ge 3 ]; then\n    return\nfi\n" ++
+            "local -a _values\ntocomp=${words[2]}\n" ++
+            "_values=(\"${(@f)$(portalctl prefix $tocomp)}\")\ncompadd -a _values\n",
         try completionBody(arena, .zsh, "pj"),
     );
     try testing.expectEqualStrings(

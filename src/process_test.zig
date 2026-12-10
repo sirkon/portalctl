@@ -1303,7 +1303,7 @@ test "the jumper flag renames every file and rewrites every placeholder" {
         try testing.expect(std.mem.indexOf(u8, completion, "zz") != null);
         try expectFile(arena, try jumperCompletionPath(arena, &sandbox.home, entry.kind, "zz"), completion);
 
-        if (entry.kind == .zsh) try testing.expect(std.mem.startsWith(u8, completion, "#compdef zz\ncompdef _zz zz\n"));
+        if (entry.kind == .zsh) try testing.expect(std.mem.startsWith(u8, completion, "#compdef zz\n\n"));
         if (entry.kind == .bash) try testing.expect(std.mem.indexOf(u8, completion, "complete -F complete_portal zz") != null);
 
         try expectMissingFile(try jumperCompletionPath(arena, &sandbox.home, entry.kind, "pj"));
@@ -1324,6 +1324,35 @@ test "completion accepts only the exact lower-case shell tokens" {
     }
 
     try expectTree(arena, sandbox.home.root, &.{});
+}
+
+test "the hidden route predicts portal names for delete, show and prefix" {
+    var sandbox = try Sandbox.init();
+    defer sandbox.deinit();
+    const arena = sandbox.arena.allocator();
+
+    for ([_][]const u8{ "alpha", "beta", "gamma" }) |name| {
+        const added = try runIn(&sandbox, sandbox.home.root, &.{ "here", name });
+        defer added.deinit(testing.allocator);
+        try expectSucceeded(added);
+    }
+
+    for ([_]struct { index: u8, cur: []const u8, expected: []const u8 }{
+        .{ .index = 0, .cur = "", .expected = "alpha\nbeta\ngamma\n" },
+        .{ .index = 1, .cur = "b", .expected = "beta\n" },
+        .{ .index = 2, .cur = "g", .expected = "gamma\n" },
+    }) |case| {
+        const index = try std.fmt.allocPrint(arena, "{d}", .{case.index});
+        const result = try runSandbox(&sandbox, &.{
+            dap.Completion.route_marker,
+            index,
+            case.cur,
+            "portalctl",
+        });
+        defer result.deinit(testing.allocator);
+        try expectSucceeded(result);
+        try testing.expectEqualStrings(case.expected, result.stdout);
+    }
 }
 
 test "there is no setup command" {

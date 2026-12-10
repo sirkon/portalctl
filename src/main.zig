@@ -12,6 +12,7 @@ const command_prefix = @import("command_prefix.zig");
 const command_show = @import("command_show.zig");
 const command_version = @import("command_version.zig");
 const portal_name = @import("portal_name.zig");
+const predictor = @import("predictor.zig");
 
 const PortalName = portal_name.PortalName;
 
@@ -25,11 +26,15 @@ const def = .{
     .delete = dap.Command(.{ .help = "Remove portal with the given name." }, .{
         .name = dap.Argument(PortalName){
             .validation = portal_name.portalNameValidation,
+            .completion = dap.Completion.custom(predictor.portalNames),
             .help = "Portal name to delete.",
         },
     }),
     .show = dap.Command(.{ .help = "Show path of the given portal." }, .{
-        .name = dap.Argument(dap.String){ .help = "Portal name." },
+        .name = dap.Argument(dap.String){
+            .completion = dap.Completion.custom(predictor.portalNames),
+            .help = "Portal name.",
+        },
     }),
     .list = dap.Command(.{ .help = "List portals." }, .{
         .prefix = dap.Argument(dap.String){
@@ -40,6 +45,7 @@ const def = .{
     .prefix = dap.Command(.{ .help = "List all portals with the given prefix." }, .{
         .prefix = dap.Argument(dap.String){
             .default = dap.defaultValue(dap.String, ""),
+            .completion = dap.Completion.custom(predictor.portalNames),
             .help = "Portal name prefix.",
         },
     }),
@@ -52,6 +58,7 @@ const def = .{
             .default = dap.defaultValue(dap.String, "pj"),
             .validation = jumperValidation,
             .help = "Jumper function name to cd into portals.",
+            .completion = .disabled,
         },
     }),
 };
